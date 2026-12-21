@@ -1,0 +1,85 @@
+rules_version = '2';
+// Reglas de seguridad · Concentrado local
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function P(c, id) { return /databases/$(database)/documents/$(c)/$(id); }
+    function signed() { return request.auth != null; }
+    function active() { return signed() && exists(P('uids', request.auth.uid)); }
+    function prof() { return get(P('uids', request.auth.uid)).data; }
+    function isAdmin() { return active() && prof().role == 'admin'; }
+    function isPresb() { return active() && prof().role == 'presbitero'; }
+    function myU() { return prof().u; }
+    function myPid() { return prof().pid; }
+    function firstAdmin() { return signed() && exists(P('meta', 'admin')) && get(P('meta', 'admin')).data.uid == request.auth.uid; }
+    function nd() { return request.resource.data; }
+    function only(keys) { return nd().diff(resource.data).affectedKeys().hasOnly(keys); }
+    function userOf(u) { return get(P('users', u)).data; }
+
+    // Marca del administrador de panel: se crea una sola vez.
+    match /meta/admin {
+      allow get: if true;
+      allow create: if signed() && nd().keys().hasOnly(['u', 'uid', 'at']) && nd().uid == request.auth.uid;
+    }
+
+    // usuario -> correo para iniciar sesión
+    match /login/{u} {
+      allow get: if true;
+      allow create: if exists(P('users', u)) && userOf(u).authEmail == nd().email && nd().keys().hasOnly(['email'])
+        && (isAdmin() || (isPresb() && userOf(u).pid == myU()) || (firstAdmin() && userOf(u).role == 'admin'));
+      allow delete: if isAdmin() || (isPresb() && exists(P('users', u)) && userOf(u).pid == myU() && userOf(u).role == 'pastor');
+    }
+
+    // cuenta de acceso -> usuario y cargo
+    match /uids/{x} {
+      allow get: if signed() && (x == request.auth.uid || isAdmin() || (isPresb() && resource.data.pid == myU()));
+      allow create: if exists(P('users', nd().u))
+        && userOf(nd().u).uid == x && userOf(nd().u).role == nd().role && userOf(nd().u).pid == nd().pid
+        && nd().keys().hasOnly(['u', 'role', 'pid'])
+        && ((isAdmin() && nd().role == 'presbitero')
+          || (isPresb() && nd().role == 'pastor' && nd().pid == myU())
+          || (x == request.auth.uid && nd().role == 'admin' && firstAdmin() && !exists(P('uids', x))));
+      allow delete: if isAdmin() && x != request.auth.uid
+        || (isPresb() && resource.data.role == 'pastor' && resource.data.pid == myU());
+    }
+
+    match /users/{u} {
+      allow read: if active();
+      allow create: if nd().u == u && (
+           (isAdmin() && nd().role == 'presbitero' && nd().pid == u)
+        || (isPresb() && nd().role == 'pastor' && nd().pid == myU())
+        || (firstAdmin() && nd().role == 'admin' && nd().pid == '' && nd().uid == request.auth.uid));
+      allow update: if active() && (
+           (u == myU() && only(['name', 'iglesia', 'pwAt']))
+        || (isAdmin() && only(['name', 'presb', 'iglesia', 'pwAt']))
+        || (isPresb() && resource.data.pid == myU() && resource.data.role == 'pastor' && only(['name', 'iglesia', 'pwAt'])));
+      allow delete: if (isAdmin() && u != myU())
+        || (isPresb() && resource.data.role == 'pastor' && resource.data.pid == myU());
+    }
+
+    match /reports/{id} {
+      allow read: if active() && (isAdmin() || (isPresb() && resource.data.pid == myU()) || resource.data.uid == myU());
+      allow create, update: if active() && id.matches(nd().uid + '__.*') && (
+           (isPresb() && nd().pid == myU() && (resource == null || resource.data.pid == myU()))
+        || (nd().uid == myU() && nd().pid == myPid() && (resource == null || resource.data.uid == myU())));
+    }
+
+    match /hist/{id} {
+      allow read: if active() && (isAdmin() || resource.data.pid == myPid());
+      allow create, update: if isPresb() && nd().pid == myU() && id.matches(myU() + '__.*');
+    }
+
+    // contraseñas cifradas (solo el administrador y el presbítero pueden descifrarlas)
+    match /pwc/{u} {
+      allow read: if isAdmin() || (isPresb() && resource.data.pid == myU());
+      allow create, update: if active() && (isAdmin() || u == myU()
+        || (isPresb() && nd().pid == myU() && exists(P('users', u)) && userOf(u).pid == myU()));
+      allow delete: if isAdmin() || (isPresb() && resource.data.pid == myU());
+    }
+
+    // llaves públicas y llaves privadas cifradas con la contraseña de su dueño
+    match /keys/{k} {
+      allow read: if active();
+      allow write: if active() && (k == myU() || isAdmin());
+    }
+  }
+}
